@@ -1,0 +1,1195 @@
+'use strict';
+
+/* ================================ yordamchilar ============================== */
+const app = document.getElementById('app');
+const state = { user: null, checked: false, timer: null, meAt: 0, dirty: false };
+const LETTERS = 'ABCDEF';
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = (n) => String(n).padStart(2, '0');
+const fmtDate = (d) => {
+  if (!d) return '—';
+  const x = new Date(d);
+  return `${pad(x.getDate())}.${pad(x.getMonth() + 1)}.${x.getFullYear()} ${pad(x.getHours())}:${pad(x.getMinutes())}`;
+};
+const fmtDur = (s) => (s == null ? '—' : s >= 60 ? `${Math.floor(s / 60)} daq ${s % 60} s` : `${s} s`);
+const fmtClock = (s) => `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
+
+async function api(path, opts = {}) {
+  const r = await fetch('/api' + path, {
+    method: opts.method || 'GET',
+    headers: opts.body ? { 'Content-Type': 'application/json' } : {},
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+    credentials: 'same-origin',
+  });
+  let data = {};
+  try { data = await r.json(); } catch { /* json emas */ }
+  if (!r.ok) {
+    if (r.status === 401 && !path.startsWith('/auth/')) { state.user = null; go('#/login'); }
+    throw new Error(data.error || 'Xatolik yuz berdi');
+  }
+  return data;
+}
+
+function toast(msg, type = '') {
+  const t = document.createElement('div');
+  t.className = 'toast ' + type;
+  t.textContent = msg;
+  $('#toasts').appendChild(t);
+  setTimeout(() => t.remove(), 3500);
+}
+
+function modal(title, html, mount, wide) {
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  ov.innerHTML = `<div class="modal${wide ? ' wide' : ''}"><div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" data-close type="button">&times;</button></div><div class="modal-body">${html}</div></div>`;
+  document.body.appendChild(ov);
+  const close = () => ov.remove();
+  ov.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) close(); });
+  if (mount) mount($('.modal-body', ov), close);
+  return close;
+}
+
+function confirmBox(message, okText = "Ha, o'chirish") {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v, close) => { if (!done) { done = true; close(); resolve(v); } };
+    modal('Tasdiqlang', `<p>${esc(message)}</p><div class="modal-actions"><button class="btn" data-close>Bekor qilish</button><button class="btn danger" id="cf-ok">${esc(okText)}</button></div>`, (body, close) => {
+      $('#cf-ok', body).onclick = () => finish(true, close);
+      body.closest('.overlay').addEventListener('click', (e) => { if (e.target.closest('[data-close]')) finish(false, close); });
+    });
+  });
+}
+
+function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+const setBusy = (btn, busy) => { if (btn) btn.disabled = busy; };
+
+/* ================================== maket ================================== */
+function layout(content, active) {
+  const u = state.user;
+  app.innerHTML = `
+    <header class="top">
+      <a class="brand" href="#/">📝 Test tizimi</a>
+      <nav>
+        <a href="#/challenge" class="chal ${active === 'challenge' ? 'on' : ''}">🔥 Challenge</a>
+        <a href="#/" class="${active === 'home' ? 'on' : ''}">Fanlar</a>
+        <a href="#/leaderboard/week" class="${active === 'lb' ? 'on' : ''}">🏆 Reyting</a>
+        <a href="#/shop" class="${active === 'shop' ? 'on' : ''}">🛍 Do'kon</a>
+        <a href="#/premium" class="prem ${active === 'premium' ? 'on' : ''}">👑 Premium</a>
+        <a href="#/history" class="${active === 'history' ? 'on' : ''}">Natijalarim</a>
+        ${u.role === 'admin' ? `<a href="#/admin" class="${active === 'admin' ? 'on' : ''}">Admin panel</a>` : ''}
+      </nav>
+      <div class="user"><a class="coinbadge" href="#/shop" title="Coin balansi">🪙 <b>${Number(u.coins || 0).toLocaleString('ru-RU')}</b></a><a href="#/profile">${u.is_premium ? '👑 ' : ''}${esc(u.full_name)}</a><button class="btn small ghost" id="logout">Chiqish</button></div>
+    </header>
+    <main class="wrap">${content}</main>`;
+  $('#logout').onclick = async () => {
+    try { await api('/auth/logout', { method: 'POST' }); } catch { /* e'tiborsiz */ }
+    state.user = null; go('#/login');
+  };
+}
+
+function adminLayout(content, tab) {
+  const tabs = [['', 'Boshqaruv'], ['/subjects', 'Fanlar va testlar'], ['/challenges', '🔥 Challenge'], ['/leaderboard', '🏆 Reyting'], ['/shop', "🛍 Do'kon"], ['/premium', '👑 Premium'], ['/orders', '📦 Buyurtmalar'], ['/results', 'Natijalar'], ['/users', 'Foydalanuvchilar']];
+  layout(`<div class="tabs">${tabs.map(([p, t]) => `<a href="#/admin${p}" class="${tab === p ? 'on' : ''}">${t}</a>`).join('')}</div>${content}`, 'admin');
+}
+
+/* ================================== auth =================================== */
+function viewAuth(mode) {
+  const reg = mode === 'register';
+  app.innerHTML = `
+    <div class="auth"><div class="card">
+      <h2 class="center">📝 Test tizimi</h2>
+      <p class="center muted">${reg ? "Yangi hisob yaratish" : 'Tizimga kirish'}</p>
+      <form id="af" autocomplete="on">
+        ${reg ? '<label>Ism-familiya<input type="text" name="full_name" required maxlength="80" autocomplete="name"></label>' : ''}
+        <label>Login<input type="text" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+        <label>Parol<input type="password" name="password" required minlength="${reg ? 6 : 1}" autocomplete="${reg ? 'new-password' : 'current-password'}"></label>
+        <div class="err" id="aerr"></div>
+        <button class="btn primary" style="width:100%">${reg ? "Ro'yxatdan o'tish" : 'Kirish'}</button>
+      </form>
+      <p class="center small muted" style="margin-bottom:0">${reg ? 'Hisobingiz bormi? <a href="#/login">Kirish</a>' : 'Hisobingiz yo\'qmi? <a href="#/register">Ro\'yxatdan o\'tish</a>'}</p>
+    </div></div>`;
+  $('#af').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target; const btn = $('button', f);
+    setBusy(btn, true); $('#aerr').textContent = '';
+    try {
+      const body = Object.fromEntries(new FormData(f));
+      const r = await api(reg ? '/auth/register' : '/auth/login', { method: 'POST', body });
+      state.user = r.user; go('#/');
+    } catch (err) { $('#aerr').textContent = err.message; setBusy(btn, false); }
+  };
+}
+
+/* ============================ talaba: fanlar ro'yxati ======================= */
+async function viewHome() {
+  layout('<p class="muted">Yuklanmoqda…</p>', 'home');
+  const [{ subjects }, chal] = await Promise.all([api('/subjects'), api('/challenge/today').catch(() => null)]);
+  const cards = subjects.map((s) => `
+    <a class="card subj" href="#/subject/${s.id}">
+      <h3>${esc(s.name)}</h3>
+      <p class="muted small" style="margin:0">${esc(s.description) || '&nbsp;'}</p>
+      <div class="chips">
+        <span class="chip">📚 ${s.test_count} ta test</span>
+        ${s.attempts ? `<span class="chip">✅ topshirilgan: ${s.attempts}</span>` : ''}
+      </div>
+      <span class="btn primary">Testlarni ko'rish →</span>
+    </a>`).join('');
+  layout(`${challengeBanner(chal)}<h1>Fanlar</h1>${subjects.length ? `<div class="grid">${cards}</div>` : '<div class="card muted">Hozircha fanlar yo\'q.</div>'}`, 'home');
+}
+
+/* ============================ talaba: fan ichidagi testlar ================== */
+async function viewSubject(id) {
+  layout('<p class="muted">Yuklanmoqda…</p>', 'home');
+  const { subject, tests } = await api('/subjects/' + id);
+  const cards = tests.map((s) => `
+    <div class="card">
+      <h3>${esc(s.name)}</h3>
+      <p class="muted small" style="margin:0">${esc(s.description) || '&nbsp;'}</p>
+      <div class="chips">
+        <span class="chip">📋 ${s.questions_per_test} ta savol</span>
+        <span class="chip">⏱ ${s.time_limit_min ? s.time_limit_min + ' daqiqa' : 'vaqt cheklovsiz'}</span>
+        <span class="chip">✅ o'tish: ${s.pass_percent}%</span>
+        ${s.coins_per_correct ? `<span class="chip">🪙 +${s.coins_per_correct}/javob ${state.user.is_premium ? '' : '(👑 Premium)'}</span>` : ''}
+      </div>
+      ${s.attempts ? `<p class="small">Eng yaxshi natija: <span class="badge ${s.passed ? 'ok' : 'bad'}">${s.best_percent}%</span> · urinishlar: ${s.attempts}</p>` : '<p class="small muted">Hali topshirilmagan</p>'}
+      <div class="row">
+        ${s.question_count ? `<a class="btn primary" href="#/test/${s.id}">${s.attempts ? 'Qayta topshirish' : 'Boshlash'}</a>` : '<span class="muted small">Savollar hali qo\'shilmagan</span>'}
+        <button class="btn" data-lb="${s.id}" data-name="${esc(s.name)}">🏆 Reyting</button>
+      </div>
+    </div>`).join('');
+  layout(`<p><a href="#/">← Fanlar</a></p><h1>${esc(subject.name)}</h1>
+    ${subject.description ? `<p class="muted">${esc(subject.description)}</p>` : ''}
+    <h3>Testni tanlang</h3>
+    ${tests.length ? `<div class="grid">${cards}</div>` : '<div class="card muted">Bu fanda hozircha testlar yo\'q.</div>'}`, 'home');
+  $$('[data-lb]').forEach((b) => (b.onclick = async () => {
+    try {
+      const { top } = await api(`/tests/${b.dataset.lb}/leaderboard`);
+      modal('Reyting: ' + b.dataset.name, top.length
+        ? `<div class="table-wrap"><table style="min-width:0"><tr><th>#</th><th>Ism</th><th>Natija</th><th>Vaqt</th></tr>${top.map((t, i) => `<tr${t.me ? ' style="background:#eef2ff"' : ''}><td>${i + 1}</td><td>${esc(t.full_name)}</td><td><b>${t.percent}%</b> <span class="muted small">(${t.score}/${t.total})</span></td><td>${fmtDur(t.duration_sec)}</td></tr>`).join('')}</table></div>`
+        : '<p class="muted">Hali natijalar yo\'q.</p>');
+    } catch (e) { toast(e.message, 'bad'); }
+  }));
+}
+
+/* ================================== test =================================== */
+async function viewTest(testId, mode) {
+  const isCh = mode === 'challenge';
+  layout('<p class="muted">Test tayyorlanmoqda…</p>', 'home');
+  let t;
+  try { t = await api(isCh ? '/challenge/today/start' : `/tests/${testId}/start`, { method: 'POST' }); }
+  catch (e) { layout(`<div class="card error">${esc(e.message)}</div><p><a href="#/">← Fanlarga qaytish</a></p>`, isCh ? 'challenge' : 'home'); return; }
+
+  const key = (isCh ? 'cans_' : 'ans_') + t.result_id;
+  let answers = {};
+  try { answers = JSON.parse(localStorage.getItem(key) || '{}'); } catch { answers = {}; }
+  const qs = t.questions;
+  let idx = 0, submitting = false;
+  const endsAt = t.remaining_sec != null ? Date.now() + t.remaining_sec * 1000 : null;
+  const answered = () => qs.filter((q) => answers[q.id] !== undefined).length;
+  const save = () => { try { localStorage.setItem(key, JSON.stringify(answers)); } catch { /* to'lgan */ } };
+
+  layout(`
+    <div class="test-bar"><div><h2 style="margin:0">${esc(t.subject.name)} — ${esc(t.test.name)}</h2><span class="muted small" id="cnt"></span></div>
+      ${endsAt ? '<div class="timer" id="timer">--:--</div>' : ''}</div>
+    <div class="progress"><i id="bar"></i></div>
+    <div class="card" id="qbox"></div>
+    <div class="row between" style="margin-top:14px">
+      <button class="btn" id="prev">← Oldingi</button>
+      <button class="btn primary" id="finish">Yakunlash</button>
+      <button class="btn" id="next">Keyingi →</button>
+    </div>
+    <div class="nav-grid" id="navgrid"></div>`, 'home');
+
+  const draw = () => {
+    const q = qs[idx];
+    $('#cnt').textContent = `Savol ${idx + 1} / ${qs.length} · javob berilgan: ${answered()}`;
+    $('#bar').style.width = (answered() * 100 / qs.length) + '%';
+    $('#qbox').innerHTML = `<div class="qtext">${idx + 1}. ${esc(q.text)}</div>` + q.options.map((o, j) =>
+      `<button class="opt ${answers[q.id] === j ? 'sel' : ''}" data-j="${j}"><span class="l">${LETTERS[j]}</span><span>${esc(o)}</span></button>`).join('');
+    $$('.opt', $('#qbox')).forEach((b) => (b.onclick = () => { answers[q.id] = Number(b.dataset.j); save(); draw(); }));
+    $('#navgrid').innerHTML = qs.map((x, i) => `<button data-i="${i}" class="${answers[x.id] !== undefined ? 'done' : ''} ${i === idx ? 'cur' : ''}">${i + 1}</button>`).join('');
+    $$('#navgrid button').forEach((b) => (b.onclick = () => { idx = Number(b.dataset.i); draw(); }));
+    $('#prev').disabled = idx === 0;
+    $('#next').disabled = idx === qs.length - 1;
+  };
+
+  const finish = async (auto) => {
+    if (submitting) return;
+    if (!auto) {
+      const left = qs.length - answered();
+      const ok = await confirmBox(left ? `${left} ta savolga javob berilmagan. Testni yakunlaysizmi?` : 'Testni yakunlaysizmi?', 'Yakunlash');
+      if (!ok) return;
+    }
+    submitting = true;
+    clearInterval(state.timer);
+    try {
+      const r = await api(isCh ? `/challenge-attempts/${t.result_id}/submit` : `/results/${t.result_id}/submit`, { method: 'POST', body: { answers } });
+      state.dirty = true;
+      localStorage.removeItem(key);
+      window.onbeforeunload = null;
+      go((isCh ? '#/challenge-result/' : '#/result/') + r.id);
+    } catch (e) { submitting = false; toast(e.message, 'bad'); }
+  };
+
+  $('#prev').onclick = () => { if (idx > 0) { idx--; draw(); } };
+  $('#next').onclick = () => { if (idx < qs.length - 1) { idx++; draw(); } };
+  $('#finish').onclick = () => finish(false);
+  window.onbeforeunload = () => 'Test tugallanmagan!';
+  draw();
+
+  if (endsAt) {
+    const tick = () => {
+      const left = Math.max(0, Math.round((endsAt - Date.now()) / 1000));
+      const el = $('#timer');
+      if (!el) return clearInterval(state.timer);
+      el.textContent = fmtClock(left);
+      el.classList.toggle('warn', left <= 60);
+      if (left <= 0) { toast('Vaqt tugadi!', 'bad'); finish(true); }
+    };
+    tick();
+    state.timer = setInterval(tick, 500);
+  }
+}
+
+/* ================================= natija ================================== */
+async function viewResult(id, mode) {
+  const isCh = mode === 'challenge';
+  layout('<p class="muted">Yuklanmoqda…</p>', 'history');
+  const { result: r, subject, test, review } = await api((isCh ? '/challenge-attempts/' : '/results/') + id);
+  const rows = review.map((q, i) => {
+    const opts = q.options.map((o, j) => {
+      let cls = '';
+      if (q.correct_index !== null) {
+        if (j === q.correct_index) cls = 'right';
+        else if (j === q.your_index) cls = 'wrong';
+      } else if (j === q.your_index) cls = q.is_correct ? 'right' : 'wrong';
+      return `<div class="opt ${cls}"><span class="l">${LETTERS[j]}</span><span>${esc(o)}</span></div>`;
+    }).join('');
+    return `<div class="card"><div class="row between"><b>${i + 1}. ${esc(q.text)}</b>${q.is_correct ? '<span class="badge ok">To\'g\'ri</span>' : q.your_index === null ? '<span class="badge gray">Javobsiz</span>' : '<span class="badge bad">Noto\'g\'ri</span>'}</div><div style="margin-top:10px">${opts}</div>${q.explanation ? `<div class="expl">💡 ${esc(q.explanation)}</div>` : ''}</div>`;
+  }).join('');
+  layout(`
+    <div class="card score ${r.passed ? 'ok' : 'bad'}">
+      <div class="muted">${esc(subject.name)} — ${esc(test.name)}${r.user ? ' · ' + esc(r.user) : ''}</div>
+      <div class="big">${r.percent}%</div>
+      <p style="margin:.4em 0"><span class="badge ${r.passed ? 'ok' : 'bad'}">${r.passed ? "✓ Testdan o'tdingiz" : "✗ Testdan o'tmadingiz"}</span> <span class="muted small">(o'tish bali: ${test.pass_percent}%)</span></p>
+      <p class="muted">To'g'ri javoblar: <b>${r.score}</b> / ${r.total} · Vaqt: ${fmtDur(r.duration_sec)} · ${fmtDate(r.finished_at)}</p>
+      ${r.coins > 0 ? `<div class="coin-win">+${r.coins} 🪙 yig'dingiz!</div>` : r.missed_coins > 0 ? `<div class="missed">👑 Premium bo'lganingizda <b>+${r.missed_coins} 🪙</b> olgan bo'lardingiz. <a href="#/premium">Premium olish →</a></div>` : isCh ? '<p class="muted small">Bu safar coin yo\'q.</p>' : r.first_attempt === false ? '<p class="muted small">🪙 Coin faqat testning birinchi urinishi uchun beriladi.</p>' : '<p class="muted small">Bu safar to\'g\'ri javob bo\'lmadi — coin yo\'q.</p>'}
+      <div class="row" style="justify-content:center">${isCh ? '<a class="btn primary" href="#/leaderboard/week">🏆 Reyting</a><a class="btn" href="#/challenge">Challenge</a>' : `<a class="btn primary" href="#/test/${test.id}">Qayta topshirish</a><a class="btn" href="#/leaderboard/week">🏆 Reyting</a>`}<a class="btn" href="#/">Fanlar</a><a class="btn" href="#/history">Natijalarim</a></div>
+    </div>
+    <h3 style="margin-top:22px">Javoblar tahlili</h3>
+    ${test.show_answers || state.user.role === 'admin' ? '' : '<p class="muted small">Bu fan uchun to\'g\'ri javoblar ko\'rsatilmaydi.</p>'}
+    <div class="review">${rows}</div>`, 'history');
+}
+
+async function viewHistory() {
+  layout('<p class="muted">Yuklanmoqda…</p>', 'history');
+  const { results } = await api('/results/mine');
+  layout(`<h1>Natijalarim</h1>${results.length ? `<div class="table-wrap"><table>
+    <tr><th>Fan / Test</th><th>Natija</th><th>To'g'ri</th><th>Coin</th><th>Vaqt</th><th>Sana</th><th></th></tr>
+    ${results.map((r) => `<tr><td>${esc(r.subject_name)} <span class="muted">— ${esc(r.test_name)}</span></td><td><span class="badge ${r.passed ? 'ok' : 'bad'}">${r.percent}%</span></td><td>${r.score}/${r.total}</td><td>${r.coins ? '+' + r.coins + ' 🪙' : '—'}</td><td>${fmtDur(r.duration_sec)}</td><td>${fmtDate(r.finished_at)}</td><td class="actions"><a class="btn small" href="#/result/${r.id}">Ko'rish</a></td></tr>`).join('')}
+  </table></div>` : '<div class="card muted">Siz hali test topshirmagansiz.</div>'}`, 'history');
+}
+
+function viewProfile() {
+  const u = state.user;
+  layout(`<h1>Profil</h1><div class="card" style="max-width:440px">
+    <p><b>${esc(u.full_name)}</b><br><span class="muted">@${esc(u.username)} · ${u.role === 'admin' ? 'Administrator' : 'Talaba'}</span></p>
+    <h3>Parolni o'zgartirish</h3>
+    <form id="pf"><label>Joriy parol<input type="password" name="old_password" required autocomplete="current-password"></label>
+    <label>Yangi parol<input type="password" name="new_password" required minlength="6" autocomplete="new-password"></label>
+    <button class="btn primary">Saqlash</button></form></div>`, '');
+  $('#pf').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('/auth/change-password', { method: 'POST', body: Object.fromEntries(new FormData(e.target)) }); e.target.reset(); toast("Parol o'zgartirildi", 'ok'); }
+    catch (err) { toast(err.message, 'bad'); }
+  };
+}
+
+/* ============================== ADMIN: boshqaruv ============================ */
+async function viewAdminHome() {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '');
+  const s = await api('/admin/stats');
+  const t = s.totals;
+  adminLayout(`
+    <div class="stats">
+      <div class="stat"><b>${t.students}</b><span>Talabalar</span></div>
+      <div class="stat"><b>${t.subjects}</b><span>Fanlar</span></div>
+      <div class="stat"><b>${t.tests}</b><span>Testlar</span></div>
+      <div class="stat"><b>${t.questions}</b><span>Savollar</span></div>
+      <div class="stat"><b>${t.finished}</b><span>Topshirilgan testlar</span></div>
+      <div class="stat"><b>${t.finished ? Math.round(t.passed * 100 / t.finished) + '%' : '—'}</b><span>O'tish ko'rsatkichi</span></div>
+      <div class="stat"><b>${t.avg_percent}%</b><span>O'rtacha ball</span></div>
+    </div>
+    <h3>Fanlar bo'yicha</h3>
+    <div class="table-wrap" style="margin-bottom:22px"><table><tr><th>Fan</th><th>Urinishlar</th><th>O'rtacha ball</th><th>O'tganlar</th></tr>
+    ${s.per_subject.map((p) => `<tr><td>${esc(p.name)}</td><td>${p.attempts}</td><td>${p.avg_percent ?? '—'}${p.avg_percent != null ? '%' : ''}</td><td>${p.pass_rate ?? '—'}${p.pass_rate != null ? '%' : ''}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">Ma\'lumot yo\'q</td></tr>'}</table></div>
+    <h3>So'nggi natijalar</h3>
+    <div class="table-wrap"><table><tr><th>Talaba</th><th>Fan / Test</th><th>Natija</th><th>Sana</th><th></th></tr>
+    ${s.recent.map((r) => `<tr><td>${esc(r.user)}</td><td>${esc(r.subject)} — ${esc(r.test)}</td><td><span class="badge ${r.passed ? 'ok' : 'bad'}">${r.percent}%</span></td><td>${fmtDate(r.finished_at)}</td><td class="actions"><a class="btn small" href="#/result/${r.id}">Ko'rish</a></td></tr>`).join('') || '<tr><td colspan="5" class="muted">Hali natijalar yo\'q</td></tr>'}</table></div>`, '');
+}
+
+/* ============================== ADMIN: fanlar =============================== */
+function openSubjectModal(subject, after) {
+  const v = { name: '', description: '', is_active: true, ...(subject || {}) };
+  modal(subject ? 'Fanni tahrirlash' : 'Yangi fan', `<form id="sf">
+    <label>Fan nomi<input type="text" name="name" required maxlength="100" value="${esc(v.name)}"></label>
+    <label>Tavsif (ixtiyoriy)<textarea name="description" rows="2" maxlength="500">${esc(v.description)}</textarea></label>
+    <label class="check"><input type="checkbox" name="is_active" ${v.is_active ? 'checked' : ''}> Faol (talabalarga ko'rinadi)</label>
+    <div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Saqlash</button></div></form>`, (body, close) => {
+    $('#sf', body).onsubmit = async (e) => {
+      e.preventDefault();
+      const el = e.target.elements;
+      try {
+        await api(subject ? `/admin/subjects/${subject.id}` : '/admin/subjects', {
+          method: subject ? 'PUT' : 'POST', body: { name: el.name.value, description: el.description.value, is_active: el.is_active.checked },
+        });
+        close(); toast('Saqlandi', 'ok'); after();
+      } catch (err) { toast(err.message, 'bad'); }
+    };
+  });
+}
+
+async function viewAdminSubjects() {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/subjects');
+  const { subjects } = await api('/admin/subjects');
+  const byId = Object.fromEntries(subjects.map((s) => [s.id, s]));
+  adminLayout(`
+    <div class="toolbar"><h2 class="grow" style="margin:0">Fanlar</h2><button class="btn primary" id="newsub">+ Yangi fan</button></div>
+    <div class="table-wrap"><table><tr><th>Fan</th><th>Testlar</th><th>Holat</th><th></th></tr>
+    ${subjects.map((s) => `<tr>
+      <td><b>${esc(s.name)}</b><div class="muted small">${esc(s.description)}</div></td><td>${s.test_count}</td>
+      <td>${s.is_active ? '<span class="badge ok">Faol</span>' : '<span class="badge gray">Yashirin</span>'}</td>
+      <td class="actions">
+        <a class="btn small primary" href="#/admin/subject/${s.id}">Testlar</a>
+        <button class="btn small" data-edit="${s.id}">Tahrirlash</button>
+        <button class="btn small danger" data-del="${s.id}">O'chirish</button>
+      </td></tr>`).join('') || '<tr><td colspan="4" class="muted">Hali fan qo\'shilmagan</td></tr>'}</table></div>`, '/subjects');
+  $('#newsub').onclick = () => openSubjectModal(null, viewAdminSubjects);
+  $$('[data-edit]').forEach((b) => (b.onclick = () => openSubjectModal(byId[b.dataset.edit], viewAdminSubjects)));
+  $$('[data-del]').forEach((b) => (b.onclick = async () => {
+    const s = byId[b.dataset.del];
+    if (!(await confirmBox(`"${s.name}" fani, uning barcha testlari, savollari va natijalari o'chiriladi. Davom etasizmi?`))) return;
+    try { await api('/admin/subjects/' + s.id, { method: 'DELETE' }); toast("O'chirildi", 'ok'); viewAdminSubjects(); } catch (e) { toast(e.message, 'bad'); }
+  }));
+}
+
+/* ======================== ADMIN: fan ichidagi testlar ======================= */
+function openTestModal(subjectId, test, after) {
+  const v = { name: '', description: '', time_limit_min: 0, questions_per_test: 0, pass_percent: 60, coins_per_correct: 1, shuffle_questions: true, show_answers: true, is_active: true, ...(test || {}) };
+  modal(test ? 'Testni tahrirlash' : 'Yangi test', `<form id="tf">
+    <label>Test nomi (masalan: 1-test)<input type="text" name="name" required maxlength="100" value="${esc(v.name)}"></label>
+    <label>Tavsif (ixtiyoriy)<textarea name="description" rows="2" maxlength="500">${esc(v.description)}</textarea></label>
+    <div class="row" style="align-items:flex-start">
+      <label style="flex:1;min-width:140px">Vaqt (daqiqa, 0 = cheksiz)<input type="number" name="time_limit_min" min="0" max="600" value="${v.time_limit_min}"></label>
+      <label style="flex:1;min-width:140px">Testdagi savollar (0 = hammasi)<input type="number" name="questions_per_test" min="0" max="1000" value="${v.questions_per_test}"></label>
+      <label style="flex:1;min-width:140px">O'tish bali (%)<input type="number" name="pass_percent" min="1" max="100" value="${v.pass_percent}"></label>
+      <label style="flex:1;min-width:140px">Har to'g'ri javob uchun 🪙 (0 = coin yo'q)<input type="number" name="coins_per_correct" min="0" max="100" value="${v.coins_per_correct}"></label>
+    </div>
+    <label class="check"><input type="checkbox" name="shuffle_questions" ${v.shuffle_questions ? 'checked' : ''}> Savollar tartibini aralashtirish</label>
+    <label class="check"><input type="checkbox" name="show_answers" ${v.show_answers ? 'checked' : ''}> Test tugagach to'g'ri javoblarni ko'rsatish</label>
+    <label class="check"><input type="checkbox" name="is_active" ${v.is_active ? 'checked' : ''}> Faol (talabalarga ko'rinadi)</label>
+    <div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Saqlash</button></div></form>`, (body, close) => {
+    $('#tf', body).onsubmit = async (e) => {
+      e.preventDefault();
+      const el = e.target.elements;
+      const payload = {
+        name: el.name.value, description: el.description.value, time_limit_min: el.time_limit_min.value,
+        questions_per_test: el.questions_per_test.value, pass_percent: el.pass_percent.value, coins_per_correct: el.coins_per_correct.value,
+        shuffle_questions: el.shuffle_questions.checked, show_answers: el.show_answers.checked, is_active: el.is_active.checked,
+      };
+      try {
+        await api(test ? `/admin/tests/${test.id}` : `/admin/subjects/${subjectId}/tests`, { method: test ? 'PUT' : 'POST', body: payload });
+        close(); toast('Saqlandi', 'ok'); after();
+      } catch (err) { toast(err.message, 'bad'); }
+    };
+  });
+}
+
+async function viewAdminSubject(id) {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/subjects');
+  const [{ subject }, { tests }] = await Promise.all([api('/admin/subjects/' + id), api(`/admin/subjects/${id}/tests`)]);
+  const byId = Object.fromEntries(tests.map((t) => [t.id, t]));
+  adminLayout(`
+    <p><a href="#/admin/subjects">← Fanlar</a></p>
+    <div class="toolbar"><h2 class="grow" style="margin:0">${esc(subject.name)} <span class="muted small">(${tests.length} ta test)</span></h2><button class="btn primary" id="newtest">+ Yangi test</button></div>
+    <div class="table-wrap"><table><tr><th>Test</th><th>Savollar</th><th>Sozlamalar</th><th>Holat</th><th></th></tr>
+    ${tests.map((t) => `<tr>
+      <td><b>${esc(t.name)}</b><div class="muted small">${esc(t.description)}</div></td><td>${t.question_count}</td>
+      <td class="small muted">${t.time_limit_min ? t.time_limit_min + ' daq' : 'vaqtsiz'} · ${t.questions_per_test || 'hamma'} savol · ${t.pass_percent}% · 🪙${t.coins_per_correct}</td>
+      <td>${t.is_active ? '<span class="badge ok">Faol</span>' : '<span class="badge gray">Yashirin</span>'}</td>
+      <td class="actions">
+        <a class="btn small primary" href="#/admin/test/${t.id}">Savollar</a>
+        <a class="btn small" href="/api/admin/tests/${t.id}/export?format=docx&answers=0">Word</a>
+        <a class="btn small" href="/api/admin/tests/${t.id}/export?format=pdf&answers=0">PDF</a>
+        <button class="btn small" data-edit="${t.id}">Tahrirlash</button>
+        <button class="btn small danger" data-del="${t.id}">O'chirish</button>
+      </td></tr>`).join('') || '<tr><td colspan="5" class="muted">Bu fanda hali test yo\'q. "+ Yangi test" tugmasini bosing.</td></tr>'}</table></div>`, '/subjects');
+  const reload = () => viewAdminSubject(id);
+  $('#newtest').onclick = () => openTestModal(id, null, reload);
+  $$('[data-edit]').forEach((b) => (b.onclick = () => openTestModal(id, byId[b.dataset.edit], reload)));
+  $$('[data-del]').forEach((b) => (b.onclick = async () => {
+    const t = byId[b.dataset.del];
+    if (!(await confirmBox(`"${t.name}" testi, uning savollari va natijalari o'chiriladi. Davom etasizmi?`))) return;
+    try { await api('/admin/tests/' + t.id, { method: 'DELETE' }); toast("O'chirildi", 'ok'); reload(); } catch (e) { toast(e.message, 'bad'); }
+  }));
+}
+
+/* ============================ ADMIN: savollar ============================== */
+function openQuestionModal(base, q, after) {
+  let opts = q ? [...q.options] : ['', '', '', ''];
+  let correct = q ? q.correct_index : 0;
+  modal(q ? 'Savolni tahrirlash' : "Yangi savol", `<form id="qf">
+    <label>Savol matni<textarea name="text" rows="3" required maxlength="2000">${esc(q ? q.text : '')}</textarea></label>
+    <div class="muted small" style="margin-bottom:6px">Variantlar (to'g'ri javobni belgilang):</div>
+    <div id="opts"></div>
+    <button type="button" class="btn small ghost" id="addopt">+ Variant qo'shish</button>
+    <label style="margin-top:12px">Izoh (ixtiyoriy, test tugagach ko'rsatiladi)<textarea name="explanation" rows="2" maxlength="1000">${esc(q ? q.explanation : '')}</textarea></label>
+    <div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Saqlash</button></div></form>`, (body, close) => {
+    const box = $('#opts', body);
+    const sync = () => { opts = $$('input[type=text]', box).map((i) => i.value); const r = $('input[type=radio]:checked', box); if (r) correct = Number(r.value); };
+    const render = () => {
+      box.innerHTML = opts.map((o, i) => `<div class="optrow"><input type="radio" name="correct" value="${i}" ${i === correct ? 'checked' : ''} title="To'g'ri javob"><input type="text" value="${esc(o)}" placeholder="${LETTERS[i]} variant" maxlength="500" required>${opts.length > 2 ? `<button type="button" class="btn small danger" data-rm="${i}">×</button>` : ''}</div>`).join('');
+      $$('[data-rm]', box).forEach((b) => (b.onclick = () => { sync(); const i = Number(b.dataset.rm); opts.splice(i, 1); if (correct === i) correct = 0; else if (correct > i) correct--; render(); }));
+      $('#addopt', body).style.display = opts.length >= 6 ? 'none' : '';
+    };
+    $('#addopt', body).onclick = () => { sync(); if (opts.length < 6) { opts.push(''); render(); } };
+    render();
+    $('#qf', body).onsubmit = async (e) => {
+      e.preventDefault(); sync();
+      const payload = { text: e.target.elements.text.value, options: opts, correct_index: correct, explanation: e.target.elements.explanation.value };
+      try {
+        await api(q ? `/admin/questions/${q.id}` : `${base}/questions`, { method: q ? 'PUT' : 'POST', body: payload });
+        close(); toast('Saqlandi', 'ok'); after();
+      } catch (err) { toast(err.message, 'bad'); }
+    };
+  });
+}
+
+/* ==================== IMPORT: Word / PDF / matn (2 bosqichli) ================= */
+const toBase64 = (file) => new Promise((resolve, reject) => {
+  const fr = new FileReader();
+  fr.onload = () => resolve(String(fr.result).split(',')[1] || '');
+  fr.onerror = () => reject(new Error("Faylni o'qib bo'lmadi"));
+  fr.readAsDataURL(file);
+});
+
+function openImportModal(base, after) {
+  modal('Savollarni import qilish', `
+    <p class="muted small">Word (.docx), PDF yoki matn faylni yuklang, yoki matnni quyiga joylang. Avval <b>hamma savollar o'qiladi</b>, javobi topilmaganlariga keyingi oynada o'zingiz javob belgilaysiz, so'ng <b>bazaga qo'shiladi</b>.</p>
+    <form id="imf">
+      <label>Fayl (.docx, .pdf, .txt — 8 MB gacha)<input type="file" name="file" accept=".docx,.pdf,.txt"></label>
+      <div class="muted small center" style="margin:-4px 0 8px">yoki</div>
+      <label>Matn<textarea name="text" rows="6" placeholder="Savollarni shu yerga joylang…"></textarea></label>
+      <details class="small" style="margin-bottom:10px"><summary>Qanday format o'qiladi?</summary>
+<pre class="card small" style="white-space:pre-wrap;margin:8px 0">1. O'zbekiston poytaxti qaysi shahar?
+A) Samarqand
+B) Toshkent
+C) Buxoro
+Javob: B</pre>
+        <ul style="margin:0;padding-left:18px">
+          <li>Savol raqamli yoki raqamsiz bo'lishi mumkin; variantlar <code>A)</code>, <code>A.</code> yoki <code>a)</code>.</li>
+          <li>To'g'ri javob: <code>Javob: B</code> qatori, variant oldiga <code>*</code> yoki <code>+</code>, yoki Word'da <b>qalin</b> yozilgan variant.</li>
+          <li>Hujjat oxiridagi kalit ham o'qiladi: <code>Javoblar: 1-B 2-A 3-C</code></li>
+          <li>Javobi yo'q savollar ham olinadi — keyingi oynada belgilaysiz.</li>
+          <li>Word'ning avtomatik raqamlashi (1., A)) ba'zan o'qilmaydi. Shunda matnni Word'dan nusxalab yuqoridagi maydonga joylang.</li>
+        </ul></details>
+      <div class="err" id="imerr"></div>
+      <div class="modal-actions"><button type="button" class="btn" data-close>Yopish</button><button class="btn primary" id="imgo">Tahlil qilish</button></div>
+    </form>`, (body, close) => {
+    $('#imf', body).onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $('#imgo', body);
+      const err = $('#imerr', body);
+      err.textContent = '';
+      const file = e.target.elements.file.files[0];
+      const text = e.target.elements.text.value;
+      if (!file && !text.trim()) { err.textContent = 'Fayl tanlang yoki matn joylang'; return; }
+      if (file && file.size > 8 * 1024 * 1024) { err.textContent = 'Fayl 8 MB dan oshmasin'; return; }
+      setBusy(btn, true); btn.textContent = "O'qilmoqda…";
+      try {
+        const payload = file ? { filename: file.name, data: await toBase64(file) } : { text };
+        const parsed = await api('/admin/import/parse', { method: 'POST', body: payload });
+        if (!parsed.questions.length) {
+          err.innerHTML = `Savollar topilmadi. Format yuqoridagidek ekanini tekshiring.${parsed.preview ? `<details><summary>Fayldan o'qilgan matn</summary><pre class="small" style="white-space:pre-wrap;color:var(--text)">${esc(parsed.preview)}</pre></details>` : ''}${parsed.warnings.length ? '<br>' + parsed.warnings.map(esc).join('<br>') : ''}`;
+        } else {
+          renderImportReview(body, close, base, parsed, after);
+          return;
+        }
+      } catch (ex) { err.textContent = ex.message; }
+      setBusy(btn, false); btn.textContent = 'Tahlil qilish';
+    };
+  }, true);
+}
+
+/** 2-bosqich: topilgan savollarni ko'rib chiqish, javob belgilash, tahrirlash va saqlash */
+function renderImportReview(body, close, base, parsed, after) {
+  const drafts = parsed.questions.map((q) => ({ text: q.text, options: [...q.options], correct: q.correct_index, explanation: q.explanation || '' }));
+  let onlyMissing = false;
+  const isMissing = (d) => d.correct === null || d.correct === undefined;
+  const missingCount = () => drafts.filter(isMissing).length;
+
+  const summary = () => {
+    const miss = missingCount();
+    return `<b>${drafts.length}</b> ta savol · <span style="color:${miss ? 'var(--bad)' : 'var(--ok)'}"><b>${miss}</b> tasida javob belgilanmagan</span>`;
+  };
+  const updateBar = () => {
+    $('#rvsum', body).innerHTML = summary();
+    const ready = drafts.length - missingCount();
+    const go = $('#rvsave', body);
+    go.textContent = `Bazaga qo'shish (${ready})`;
+    go.disabled = ready === 0;
+  };
+  const cardHtml = (d, i) => `
+    <div class="draft ${isMissing(d) ? 'miss' : ''}" data-card="${i}">
+      <div class="row between" style="margin-bottom:8px">
+        <b>${i + 1}-savol</b>
+        <span class="row"><span class="badge ${isMissing(d) ? 'bad' : 'ok'}" data-badge="${i}">${isMissing(d) ? 'Javob belgilanmagan' : 'Javob bor'}</span>
+        <button type="button" class="btn small danger" data-rmd="${i}">O'chirish</button></span>
+      </div>
+      <textarea data-q="${i}" rows="2">${esc(d.text)}</textarea>
+      <div style="margin-top:8px">${d.options.map((o, j) => `
+        <div class="optrow"><input type="radio" name="rc${i}" value="${j}" data-c="${i}" ${d.correct === j ? 'checked' : ''} title="To'g'ri javob">
+          <span class="l2">${LETTERS[j]}</span><input type="text" data-o="${i}:${j}" value="${esc(o)}">
+          ${d.options.length > 2 ? `<button type="button" class="btn small danger" data-rmo="${i}:${j}">×</button>` : ''}</div>`).join('')}</div>
+      ${d.options.length < 6 ? `<button type="button" class="btn small ghost" data-addo="${i}" style="margin-top:2px">+ Variant qo'shish</button>` : ''}
+      <input type="text" data-e="${i}" value="${esc(d.explanation)}" placeholder="Izoh (ixtiyoriy)" style="margin-top:4px">
+    </div>`;
+
+  const draw = () => {
+    const list = drafts.map((d, i) => ({ d, i })).filter(({ d }) => !onlyMissing || isMissing(d));
+    $('#rvlist', body).innerHTML = list.map(({ d, i }) => cardHtml(d, i)).join('')
+      || '<div class="card muted">Barcha savollarda javob belgilangan 🎉 Endi "Bazaga qo\'shish" ni bosing.</div>';
+    updateBar();
+  };
+
+  body.innerHTML = `
+    <div class="sumbar">
+      <div class="row between">
+        <div id="rvsum"></div>
+        <label class="check" style="margin:0"><input type="checkbox" id="rvmiss"> Faqat javobsizlarni ko'rsat</label>
+      </div>
+      <div class="row between" style="margin-top:8px">
+        <button type="button" class="btn" id="rvback">← Orqaga</button>
+        <button type="button" class="btn primary" id="rvsave">Bazaga qo'shish</button>
+      </div>
+    </div>
+    ${parsed.warnings.length ? `<details class="small" style="margin:10px 0"><summary style="color:var(--warn)">⚠ Ogohlantirishlar (${parsed.warnings.length}) — shu savollar olinmadi</summary><ul style="margin:6px 0;padding-left:18px">${parsed.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}
+    <p class="muted small" style="margin:10px 0">To'g'ri javob yonidagi doirachani belgilang. Matnlarni shu yerning o'zida tahrirlashingiz mumkin.</p>
+    <div id="rvlist"></div>`;
+
+  const refreshCard = (i) => {
+    const card = $(`[data-card="${i}"]`, body);
+    if (!card) return;
+    const miss = isMissing(drafts[i]);
+    card.classList.toggle('miss', !miss ? false : true);
+    const badge = $(`[data-badge="${i}"]`, card);
+    badge.className = 'badge ' + (miss ? 'bad' : 'ok');
+    badge.textContent = miss ? 'Javob belgilanmagan' : 'Javob bor';
+    updateBar();
+  };
+
+  body.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.dataset.q !== undefined) drafts[+t.dataset.q].text = t.value;
+    else if (t.dataset.o !== undefined) { const [i, j] = t.dataset.o.split(':').map(Number); drafts[i].options[j] = t.value; }
+    else if (t.dataset.e !== undefined) drafts[+t.dataset.e].explanation = t.value;
+  });
+  body.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.dataset.c !== undefined) { const i = +t.dataset.c; drafts[i].correct = +t.value; refreshCard(i); if (onlyMissing) draw(); }
+    if (t.id === 'rvmiss') { onlyMissing = t.checked; draw(); }
+  });
+  body.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.rmd !== undefined) { drafts.splice(+b.dataset.rmd, 1); draw(); }
+    else if (b.dataset.addo !== undefined) {
+      const i = +b.dataset.addo;
+      if (drafts[i].options.length < 6) {
+        drafts[i].options.push('');
+        draw();
+        const inp = $(`[data-o="${i}:${drafts[i].options.length - 1}"]`, body);
+        if (inp) inp.focus();
+      }
+    }
+    else if (b.dataset.rmo !== undefined) {
+      const [i, j] = b.dataset.rmo.split(':').map(Number);
+      const d = drafts[i];
+      d.options.splice(j, 1);
+      if (d.correct === j) d.correct = null; else if (d.correct > j) d.correct--;
+      draw();
+    }
+  });
+  $('#rvback', body).onclick = () => { close(); openImportModal(base, after); };
+  $('#rvsave', body).onclick = async () => {
+    const ready = drafts.filter((d) => !isMissing(d));
+    for (const [k, d] of ready.entries()) {
+      if (!d.text.trim() || d.options.some((o) => !o.trim())) {
+        toast(`Savol matni yoki variant bo'sh qolgan (${drafts.indexOf(d) + 1}-savol)`, 'bad');
+        return;
+      }
+      void k;
+    }
+    const miss = missingCount();
+    if (miss && !(await confirmBox(`${miss} ta savolda javob belgilanmagan — ular qo'shilmaydi. Qolgan ${ready.length} tasini qo'shaymi?`, "Ha, qo'shish"))) return;
+    const btn = $('#rvsave', body);
+    setBusy(btn, true);
+    try {
+      const r = await api(`${base}/questions/bulk`, {
+        method: 'POST',
+        body: { questions: ready.map((d) => ({ text: d.text, options: d.options, correct_index: d.correct, explanation: d.explanation })) },
+      });
+      close();
+      toast(`${r.added} ta savol qo'shildi`, 'ok');
+      after();
+    } catch (err) { toast(err.message, 'bad'); setBusy(btn, false); }
+  };
+  draw();
+}
+
+async function viewAdminTest(id) {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/subjects');
+  const [{ test, subject }, { questions }] = await Promise.all([api('/admin/tests/' + id), api(`/admin/tests/${id}/questions`)]);
+  let filter = '';
+  const byId = Object.fromEntries(questions.map((q) => [q.id, q]));
+  adminLayout(`
+    <p><a href="#/admin/subject/${subject.id}">← ${esc(subject.name)}</a></p>
+    <div class="toolbar"><h2 class="grow" style="margin:0">${esc(subject.name)} — ${esc(test.name)} <span class="muted small">(${questions.length} ta savol)</span></h2></div>
+    <div class="toolbar">
+      <button class="btn primary" id="addq">+ Savol qo'shish</button>
+      <button class="btn" id="impq">📥 Import (Word / PDF / matn)</button>
+      <span class="grow"></span>
+      <div class="row" style="gap:6px"><span class="muted small">Eksport:</span>
+        <a class="btn small" href="/api/admin/tests/${id}/export?format=docx&answers=0">Word</a>
+        <a class="btn small" href="/api/admin/tests/${id}/export?format=pdf&answers=0">PDF</a>
+        <a class="btn small" href="/api/admin/tests/${id}/export?format=docx&answers=1">Word + javoblar</a>
+        <a class="btn small" href="/api/admin/tests/${id}/export?format=pdf&answers=1">PDF + javoblar</a></div>
+    </div>
+    <input type="search" id="qsearch" placeholder="Savollar ichidan qidirish…" style="margin-bottom:12px">
+    <div id="qlist"></div>`, '/subjects');
+
+  const list = () => {
+    const f = filter.toLowerCase();
+    const items = questions.map((q, i) => ({ q, i })).filter(({ q }) => !f || q.text.toLowerCase().includes(f) || q.options.some((o) => o.toLowerCase().includes(f)));
+    $('#qlist').innerHTML = items.map(({ q, i }) => `<div class="card qitem" style="margin-bottom:10px"><div><b>${i + 1}. ${esc(q.text)}</b>
+      <ol>${q.options.map((o, j) => `<li class="${j === q.correct_index ? 'c' : ''}">${esc(o)}</li>`).join('')}</ol>
+      ${q.explanation ? `<div class="muted small" style="margin-top:6px">💡 ${esc(q.explanation)}</div>` : ''}</div>
+      <div class="row" style="flex:none"><button class="btn small" data-eq="${q.id}">Tahrirlash</button><button class="btn small danger" data-dq="${q.id}">O'chirish</button></div></div>`).join('')
+      || '<div class="card muted">Savollar topilmadi.</div>';
+    $$('[data-eq]').forEach((b) => (b.onclick = () => openQuestionModal(`/admin/tests/${id}`, byId[b.dataset.eq], () => viewAdminTest(id))));
+    $$('[data-dq]').forEach((b) => (b.onclick = async () => {
+      if (!(await confirmBox("Bu savol o'chirilsinmi?"))) return;
+      try { await api('/admin/questions/' + b.dataset.dq, { method: 'DELETE' }); toast("O'chirildi", 'ok'); viewAdminTest(id); } catch (e) { toast(e.message, 'bad'); }
+    }));
+  };
+  list();
+  $('#qsearch').oninput = (e) => { filter = e.target.value; list(); };
+  $('#addq').onclick = () => openQuestionModal(`/admin/tests/${id}`, null, () => viewAdminTest(id));
+  $('#impq').onclick = () => openImportModal(`/admin/tests/${id}`, () => viewAdminTest(id));
+}
+
+/* ============================ ADMIN: natijalar ============================== */
+async function viewAdminResults() {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/results');
+  const { subjects } = await api('/admin/subjects');
+  let subj = '', q = '';
+  adminLayout(`
+    <div class="toolbar">
+      <select id="fs"><option value="">Barcha fanlar</option>${subjects.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>
+      <input type="search" id="fq" placeholder="Ism yoki login bo'yicha…">
+      <span class="grow"></span><a class="btn" id="csv" href="#">📊 Excel (CSV) ga eksport</a>
+    </div><div id="rt"></div>`, '/results');
+  const qs = () => `subject_id=${encodeURIComponent(subj)}&q=${encodeURIComponent(q)}`;
+  const load = async () => {
+    $('#csv').href = '/api/admin/results/export?' + qs();
+    try {
+      const { results } = await api('/admin/results?' + qs());
+      $('#rt').innerHTML = `<div class="table-wrap"><table><tr><th>Talaba</th><th>Fan / Test</th><th>Natija</th><th>To'g'ri</th><th>Vaqt</th><th>Sana</th><th></th></tr>
+      ${results.map((r) => `<tr><td>${esc(r.full_name)}<div class="muted small">@${esc(r.username)}</div></td><td>${esc(r.subject)}<div class="muted small">${esc(r.test)}</div></td><td><span class="badge ${r.passed ? 'ok' : 'bad'}">${r.percent}%</span></td><td>${r.score}/${r.total}</td><td>${fmtDur(r.duration_sec)}</td><td>${fmtDate(r.finished_at)}</td>
+      <td class="actions"><a class="btn small" href="#/result/${r.id}">Ko'rish</a><button class="btn small danger" data-dr="${r.id}">O'chirish</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">Natijalar topilmadi</td></tr>'}</table></div>`;
+      $$('[data-dr]').forEach((b) => (b.onclick = async () => {
+        if (!(await confirmBox("Bu natija o'chirilsinmi?"))) return;
+        try { await api('/admin/results/' + b.dataset.dr, { method: 'DELETE' }); load(); } catch (e) { toast(e.message, 'bad'); }
+      }));
+    } catch (e) { toast(e.message, 'bad'); }
+  };
+  let tm;
+  $('#fs').onchange = (e) => { subj = e.target.value; load(); };
+  $('#fq').oninput = (e) => { q = e.target.value; clearTimeout(tm); tm = setTimeout(load, 300); };
+  load();
+}
+
+/* ========================== ADMIN: foydalanuvchilar ========================= */
+async function viewAdminUsers() {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/users');
+  const { users } = await api('/admin/users');
+  let filter = '';
+  adminLayout(`<div class="toolbar"><h2 class="grow" style="margin:0">Foydalanuvchilar (${users.length})</h2><input type="search" id="uq" placeholder="Qidirish…"></div><div id="ut"></div>`, '/users');
+  const draw = () => {
+    const f = filter.toLowerCase();
+    const list = users.filter((u) => !f || u.full_name.toLowerCase().includes(f) || u.username.includes(f));
+    $('#ut').innerHTML = `<div class="table-wrap"><table><tr><th>Ism</th><th>Login</th><th>Rol</th><th>Holat</th><th>Premium</th><th>Coin</th><th>Ro'yxatdan o'tgan</th><th></th></tr>
+    ${list.map((u) => { const me = u.id === state.user.id; return `<tr><td>${esc(u.full_name)}</td><td>@${esc(u.username)}</td>
+      <td>${u.role === 'admin' ? '<span class="badge ok">Admin</span>' : 'Talaba'}</td>
+      <td>${u.is_blocked ? '<span class="badge bad">Bloklangan</span>' : '<span class="badge gray">Faol</span>'}</td><td>${u.premium_until && new Date(u.premium_until) > new Date() ? '<span class="badge ok">👑 ' + fmtDay(u.premium_until) + '</span>' : '<span class="muted small">Free</span>'}</td><td>${coinsTxt(u.coins)}</td><td>${fmtDate(u.created_at)}</td>
+      <td class="actions">${me ? '<span class="muted small">(siz)</span>' : `
+        <button class="btn small" data-role="${u.id}" data-to="${u.role === 'admin' ? 'student' : 'admin'}">${u.role === 'admin' ? 'Talaba qilish' : 'Admin qilish'}</button>
+        <button class="btn small" data-block="${u.id}" data-to="${u.is_blocked ? 0 : 1}">${u.is_blocked ? 'Blokdan chiqarish' : 'Bloklash'}</button>
+        <button class="btn small" data-prem="${u.id}" data-name="${esc(u.full_name)}">👑</button>
+        <button class="btn small" data-coin="${u.id}" data-name="${esc(u.full_name)}">🪙</button>
+        <button class="btn small" data-pw="${u.id}" data-name="${esc(u.full_name)}">Parol</button>
+        <button class="btn small danger" data-du="${u.id}" data-name="${esc(u.full_name)}">O'chirish</button>`}</td></tr>`; }).join('') || '<tr><td colspan="6" class="muted">Topilmadi</td></tr>'}</table></div>`;
+    const upd = async (id, body) => { try { await api('/admin/users/' + id, { method: 'PUT', body }); viewAdminUsers(); } catch (e) { toast(e.message, 'bad'); } };
+    $$('[data-role]').forEach((b) => (b.onclick = () => upd(b.dataset.role, { role: b.dataset.to })));
+    $$('[data-block]').forEach((b) => (b.onclick = () => upd(b.dataset.block, { is_blocked: b.dataset.to === '1' })));
+    $$('[data-pw]').forEach((b) => (b.onclick = () => modal('Yangi parol: ' + b.dataset.name, `<form id="pwf"><label>Yangi parol (kamida 6 belgi)<input type="text" name="password" required minlength="6" autocomplete="off"></label><div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Saqlash</button></div></form>`, (body, close) => {
+      $('#pwf', body).onsubmit = async (e) => {
+        e.preventDefault();
+        try { await api(`/admin/users/${b.dataset.pw}/reset-password`, { method: 'POST', body: { password: e.target.elements.password.value } }); close(); toast("Parol o'zgartirildi", 'ok'); } catch (err) { toast(err.message, 'bad'); }
+      };
+    })));
+    $$('[data-prem]').forEach((b) => (b.onclick = () => openPremiumGrant(b.dataset.prem, b.dataset.name, viewAdminUsers)));
+    $$('[data-coin]').forEach((b) => (b.onclick = () => modal('Coin: ' + b.dataset.name, `<form id="cf"><p class="muted small">Musbat son qo'shadi, manfiy son ayiradi (masalan 50 yoki -20). Bu coin reytingga hisoblanmaydi.</p><label>Miqdor<input type="number" name="amount" required step="1"></label><label>Izoh (ixtiyoriy)<input type="text" name="note" maxlength="200"></label><div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Saqlash</button></div></form>`, (body, close) => {
+      $('#cf', body).onsubmit = async (e) => {
+        e.preventDefault();
+        try { const r = await api(`/admin/users/${b.dataset.coin}/coins`, { method: 'POST', body: { amount: e.target.elements.amount.value, note: e.target.elements.note.value } }); close(); toast(`Yangi balans: ${r.balance} 🪙`, 'ok'); viewAdminUsers(); } catch (err) { toast(err.message, 'bad'); }
+      };
+    })));
+    $$('[data-du]').forEach((b) => (b.onclick = async () => {
+      if (!(await confirmBox(`${b.dataset.name} va uning barcha natijalari o'chiriladi. Davom etasizmi?`))) return;
+      try { await api('/admin/users/' + b.dataset.du, { method: 'DELETE' }); viewAdminUsers(); } catch (e) { toast(e.message, 'bad'); }
+    }));
+  };
+  draw();
+  $('#uq').oninput = (e) => { filter = e.target.value; draw(); };
+}
+
+/* ============================ COIN / REYTING / CHALLENGE ===================== */
+const coinsTxt = (n) => `🪙 ${Number(n || 0).toLocaleString('ru-RU')}`;
+const MEDALS = ['🥇', '🥈', '🥉'];
+const rankCell = (n) => MEDALS[n - 1] || n;
+const PERIOD_NAMES = { week: 'Haftalik', month: 'Oylik', all: 'Umumiy', prev_week: "O'tgan hafta", prev_month: "O'tgan oy" };
+const fmtShort = (s) => (s ? s.split('-').reverse().join('.') : '');
+
+function lbTable(top, withMe) {
+  if (!top.length) return '<div class="card muted">Bu davrda hali hech kim coin yig\'magan. Birinchi bo\'ling! 🚀</div>';
+  return `<div class="table-wrap"><table style="min-width:0"><tr><th>#</th><th>Ism</th><th style="text-align:right">Coin</th></tr>
+    ${top.map((t) => `<tr${withMe && t.me ? ' class="me"' : ''}><td class="rk">${rankCell(t.rank)}</td><td>${esc(t.full_name)}${withMe && t.me ? ' <span class="badge ok">siz</span>' : ''}</td><td style="text-align:right"><b>${coinsTxt(t.coins)}</b></td></tr>`).join('')}</table></div>`;
+}
+
+async function viewLeaderboard(period) {
+  if (!['week', 'month', 'all'].includes(period)) period = 'week';
+  layout('<p class="muted">Yuklanmoqda…</p>', 'lb');
+  const d = await api('/leaderboard?period=' + period);
+  const tabs = ['week', 'month', 'all'].map((p) => `<a href="#/leaderboard/${p}" class="${p === period ? 'on' : ''}">${PERIOD_NAMES[p]}</a>`).join('');
+  const range = d.start ? `${fmtShort(d.start)} — ${fmtShort(d.end)}` : 'barcha vaqt';
+  const inTop = d.top.some((t) => t.me);
+  layout(`<h1>🏆 Reyting</h1>
+    <div class="tabs">${tabs}</div>
+    <p class="muted small">${range} · test va Challenge'dan yig'ilgan coinlar (xaridlar reytingga ta'sir qilmaydi)</p>
+    ${d.me ? `<div class="card mybox">Sizning o'rningiz: <b>${d.me.rank ? d.me.rank + '-o\'rin' : 'hali yo\'q'}</b> · yig'ilgan: <b>${coinsTxt(d.me.coins)}</b>${d.me.rank && !inTop ? '' : ''}</div>` : ''}
+    ${lbTable(d.top, true)}`, 'lb');
+}
+
+function challengeBanner(c) {
+  if (!c || !c.challenge) return '';
+  const ch = c.challenge; const a = c.attempt;
+  const streak = c.streak ? `<span class="chip fire">🔥 ${c.streak} kunlik seriya</span>` : '';
+  let action;
+  if (a && a.status === 'finished') action = `<a class="btn" href="#/challenge-result/${a.id}">Natijam: ${a.score}/${a.total} · +${a.coins} 🪙</a>`;
+  else if (a) action = '<a class="btn primary" href="#/challenge-play">Davom ettirish →</a>';
+  else action = '<a class="btn primary" href="#/challenge-play">Boshlash →</a>';
+  return `<div class="challenge-banner">
+    <div><div class="cb-title">🔥 ${esc(ch.title)}</div>
+    <div class="cb-sub">${ch.question_count} ta savol · har to'g'ri javob <b>+${ch.coins_per_correct} 🪙</b>${ch.time_limit_min ? ' · ⏱ ' + ch.time_limit_min + ' daqiqa' : ''} · kuniga bir marta</div>
+    <div class="chips" style="margin:8px 0 0">${streak}${a && a.status === 'finished' ? '<span class="chip">✅ Bugun bajarildi</span>' : '<span class="chip">⏳ Bugun yutib oling!</span>'}</div></div>
+    <div>${action}</div></div>`;
+}
+
+async function viewChallenge() {
+  layout('<p class="muted">Yuklanmoqda…</p>', 'challenge');
+  const c = await api('/challenge/today');
+  if (!c.challenge) {
+    layout(`<h1>🔥 Challenge</h1><div class="card muted">Bugun uchun Challenge hali e'lon qilinmagan. Keyinroq qaytib keling!${c.streak ? `<br>🔥 Seriyangiz: ${c.streak} kun` : ''}</div>`, 'challenge');
+    return;
+  }
+  const { top } = await api('/challenge/today/leaderboard');
+  layout(`<h1>🔥 Challenge</h1>${challengeBanner(c)}
+    <p class="muted small">Challenge har kuni yangilanadi. Kuniga bitta urinish — to'g'ri javoblar uchun ko'proq coin. Bugungi qatnashchilar: ${c.challenge.participants}</p>
+    <h3>Bugungi eng yaxshilar</h3>
+    ${top.length ? `<div class="table-wrap"><table style="min-width:0"><tr><th>#</th><th>Ism</th><th>Natija</th><th>Vaqt</th><th style="text-align:right">Coin</th></tr>
+      ${top.map((t, i) => `<tr${t.me ? ' class="me"' : ''}><td class="rk">${rankCell(i + 1)}</td><td>${esc(t.full_name)}</td><td>${t.score}/${t.total}</td><td>${fmtDur(t.duration_sec)}</td><td style="text-align:right"><b>${coinsTxt(t.coins)}</b></td></tr>`).join('')}</table></div>`
+      : '<div class="card muted">Hali hech kim topshirmagan — birinchi bo\'ling!</div>'}`, 'challenge');
+}
+
+/* ================================== DO'KON ================================== */
+const ORDER_STATUS = { new: ['Yangi', 'gray'], confirmed: ['Tasdiqlandi', 'ok'], delivered: ['Topshirildi', 'ok'], cancelled: ['Bekor qilindi', 'bad'] };
+const itemImg = (i, cls = '') => (i.has_image ? `<img class="shop-img ${cls}" src="/api/shop/image/${i.id}?v=${i.image_ver}" alt="" loading="lazy">` : `<div class="shop-img ${cls} noimg">🎁</div>`);
+
+async function viewShop() {
+  layout('<p class="muted">Yuklanmoqda…</p>', 'shop');
+  const d = await api('/shop');
+  state.user.coins = d.balance;
+  const cards = d.items.map((i) => {
+    const out = i.stock !== null && i.stock <= 0;
+    const can = d.balance >= i.price;
+    return `<div class="card shop-card">${itemImg(i)}<h3>${esc(i.name)}</h3>
+      <p class="muted small" style="margin:0 0 8px">${esc(i.description) || '&nbsp;'}</p>
+      <div class="row between"><b class="price">${coinsTxt(i.price)}</b>${i.stock !== null && !out ? `<span class="muted small">qoldi: ${i.stock}</span>` : ''}</div>
+      <button class="btn ${out || !can ? '' : 'primary'}" style="width:100%;margin-top:10px" data-buy="${i.id}" data-name="${esc(i.name)}" data-price="${i.price}" ${out || !can ? 'disabled' : ''}>${out ? 'Tugagan' : can ? 'Olish' : `Yana ${i.price - d.balance} 🪙 kerak`}</button></div>`;
+  }).join('');
+  layout(`<div class="row between"><h1>🛍 Do'kon</h1><div class="balance">Balans: <b>${coinsTxt(d.balance)}</b></div></div>
+    <p class="muted small">Testlar va Challenge'da yig'ilgan coinlarga sovg'alar oling. Buyurtmangizni admin tasdiqlab, sizga topshiradi.</p>
+    ${d.items.length ? `<div class="grid shop-grid">${cards}</div>` : '<div class="card muted">Hozircha do\'konda sovg\'alar yo\'q.</div>'}
+    <h3 style="margin-top:26px">Buyurtmalarim</h3>
+    ${d.orders.length ? `<div class="table-wrap"><table style="min-width:0"><tr><th>Sovg'a</th><th>Narx</th><th>Holat</th><th>Sana</th></tr>
+      ${d.orders.map((o) => `<tr><td>${esc(o.item_name)}</td><td>${coinsTxt(o.price)}</td><td><span class="badge ${ORDER_STATUS[o.status][1]}">${ORDER_STATUS[o.status][0]}</span></td><td>${fmtDate(o.created_at)}</td></tr>`).join('')}</table></div>` : '<div class="card muted">Hali buyurtma bermagansiz.</div>'}`, 'shop');
+  $$('[data-buy]').forEach((b) => (b.onclick = async () => {
+    if (!(await confirmBox(`"${b.dataset.name}" uchun ${b.dataset.price} 🪙 sarflansinmi?`, 'Ha, olaman'))) return;
+    setBusy(b, true);
+    try { await api('/shop/buy', { method: 'POST', body: { item_id: b.dataset.buy } }); toast('Buyurtma qabul qilindi! 🎉', 'ok'); viewShop(); }
+    catch (e) { toast(e.message, 'bad'); viewShop(); }
+  }));
+}
+
+/* ============================ ADMIN: Challenge ============================== */
+function openChallengeModal(ch, after) {
+  const today = new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10);
+  const v = { challenge_date: today, title: 'Kunlik Challenge', description: '', coins_per_correct: 2, time_limit_min: 0, is_active: true, ...(ch || {}) };
+  modal(ch ? 'Challenge tahrirlash' : 'Yangi Challenge', `<form id="chf">
+    <div class="row" style="align-items:flex-start"><label style="flex:1;min-width:150px">Sana<input type="date" name="challenge_date" required value="${esc(v.challenge_date)}"></label>
+    <label style="flex:2;min-width:180px">Nomi<input type="text" name="title" maxlength="100" value="${esc(v.title)}"></label></div>
+    <label>Tavsif (ixtiyoriy)<textarea name="description" rows="2" maxlength="500">${esc(v.description)}</textarea></label>
+    <div class="row" style="align-items:flex-start"><label style="flex:1;min-width:150px">Har to'g'ri javob uchun coin<input type="number" name="coins_per_correct" min="1" max="1000" value="${v.coins_per_correct}"></label>
+    <label style="flex:1;min-width:150px">Vaqt (daqiqa, 0 = cheksiz)<input type="number" name="time_limit_min" min="0" max="600" value="${v.time_limit_min}"></label></div>
+    <label class="check"><input type="checkbox" name="is_active" ${v.is_active ? 'checked' : ''}> Faol</label>
+    <div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Saqlash</button></div></form>`, (body, close) => {
+    $('#chf', body).onsubmit = async (e) => {
+      e.preventDefault();
+      const el = e.target.elements;
+      const payload = { challenge_date: el.challenge_date.value, title: el.title.value, description: el.description.value, coins_per_correct: el.coins_per_correct.value, time_limit_min: el.time_limit_min.value, is_active: el.is_active.checked };
+      try {
+        const r = await api(ch ? `/admin/challenges/${ch.id}` : '/admin/challenges', { method: ch ? 'PUT' : 'POST', body: payload });
+        close(); toast('Saqlandi', 'ok'); if (!ch) go('#/admin/challenge/' + r.challenge.id); else after();
+      } catch (err) { toast(err.message, 'bad'); }
+    };
+  });
+}
+
+async function openGenerateModal(after) {
+  const { subjects } = await api('/admin/subjects');
+  const tomorrow = new Date(Date.now() + 5 * 3600000 + 86400000).toISOString().slice(0, 10);
+  modal('Savollarni avtomatik tanlash', `<p class="muted small">Tanlangan fandagi mavjud testlardan tasodifiy savollar nusxalanib, shu sanadagi Challenge'ga qo'shiladi (Challenge yo'q bo'lsa yaratiladi).</p>
+    <form id="gf"><div class="row" style="align-items:flex-start"><label style="flex:1;min-width:150px">Sana<input type="date" name="challenge_date" required value="${tomorrow}"></label>
+    <label style="flex:1;min-width:120px">Savollar soni<input type="number" name="count" min="1" max="100" value="10"></label></div>
+    <label>Fan (bo'sh = hammasi)<select name="subject_id"><option value="">Barcha fanlar</option>${subjects.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>
+    <div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Tanlash va qo'shish</button></div></form>`, (body, close) => {
+    $('#gf', body).onsubmit = async (e) => {
+      e.preventDefault();
+      const el = e.target.elements;
+      try {
+        const r = await api('/admin/challenges/generate', { method: 'POST', body: { challenge_date: el.challenge_date.value, count: el.count.value, subject_id: el.subject_id.value || undefined } });
+        close(); toast(`${r.added} ta savol qo'shildi`, 'ok'); go('#/admin/challenge/' + r.challenge.id); after();
+      } catch (err) { toast(err.message, 'bad'); }
+    };
+  });
+}
+
+async function viewAdminChallenges() {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/challenges');
+  const { challenges, today } = await api('/admin/challenges');
+  const byId = Object.fromEntries(challenges.map((c) => [c.id, c]));
+  adminLayout(`<div class="toolbar"><h2 class="grow" style="margin:0">🔥 Challenge (kunlik test)</h2>
+    <button class="btn" id="genc">🎲 Avtomatik savol tanlash</button><button class="btn primary" id="newc">+ Yangi Challenge</button></div>
+    <p class="muted small">Har sana uchun bitta Challenge. U talabalarda bosh sahifaning eng tepasida ko'rinadi, kuniga bir marta topshiriladi.</p>
+    <div class="table-wrap"><table><tr><th>Sana</th><th>Nomi</th><th>Savollar</th><th>Coin/javob</th><th>Topshirganlar</th><th>Holat</th><th></th></tr>
+    ${challenges.map((c) => `<tr><td>${fmtShort(c.challenge_date)}${c.challenge_date === today ? ' <span class="badge ok">bugun</span>' : ''}</td><td><b>${esc(c.title)}</b></td><td>${c.question_count}</td><td>${c.coins_per_correct}</td><td>${c.attempts}</td>
+      <td>${c.is_active ? '<span class="badge ok">Faol</span>' : '<span class="badge gray">Yashirin</span>'}</td>
+      <td class="actions"><a class="btn small primary" href="#/admin/challenge/${c.id}">Savollar</a><button class="btn small" data-edit="${c.id}">Tahrirlash</button><button class="btn small danger" data-del="${c.id}">O'chirish</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">Hali Challenge yo\'q</td></tr>'}</table></div>`, '/challenges');
+  $('#newc').onclick = () => openChallengeModal(null, viewAdminChallenges);
+  $('#genc').onclick = () => openGenerateModal(() => {});
+  $$('[data-edit]').forEach((b) => (b.onclick = () => openChallengeModal(byId[b.dataset.edit], viewAdminChallenges)));
+  $$('[data-del]').forEach((b) => (b.onclick = async () => {
+    if (!(await confirmBox("Challenge, uning savollari va natijalari o'chiriladi (berilgan coinlar qoladi). Davom etasizmi?"))) return;
+    try { await api('/admin/challenges/' + b.dataset.del, { method: 'DELETE' }); viewAdminChallenges(); } catch (e) { toast(e.message, 'bad'); }
+  }));
+}
+
+async function viewAdminChallenge(id) {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/challenges');
+  const [{ challenge: ch }, { questions }, { attempts }] = await Promise.all([api('/admin/challenges/' + id), api(`/admin/challenges/${id}/questions`), api(`/admin/challenges/${id}/attempts`)]);
+  const byId = Object.fromEntries(questions.map((q) => [q.id, q]));
+  const base = `/admin/challenges/${id}`;
+  adminLayout(`<p><a href="#/admin/challenges">← Challenge'lar</a></p>
+    <h2 style="margin:0 0 4px">🔥 ${esc(ch.title)} <span class="muted small">${fmtShort(ch.challenge_date)} · ${questions.length} ta savol · ${ch.coins_per_correct} 🪙/javob</span></h2>
+    <div class="toolbar" style="margin-top:12px"><button class="btn primary" id="addq">+ Savol qo'shish</button><button class="btn" id="impq">📥 Import (Word / PDF / matn)</button></div>
+    <div id="qlist">${questions.map((q, i) => `<div class="card qitem" style="margin-bottom:10px"><div><b>${i + 1}. ${esc(q.text)}</b>
+      <ol>${q.options.map((o, j) => `<li class="${j === q.correct_index ? 'c' : ''}">${esc(o)}</li>`).join('')}</ol></div>
+      <div class="row" style="flex:none"><button class="btn small" data-eq="${q.id}">Tahrirlash</button><button class="btn small danger" data-dq="${q.id}">O'chirish</button></div></div>`).join('') || '<div class="card muted">Savollar yo\'q. Qo\'shing yoki import qiling.</div>'}</div>
+    <h3 style="margin-top:22px">Topshirganlar (${attempts.length})</h3>
+    <div class="table-wrap"><table><tr><th>Talaba</th><th>Natija</th><th>Vaqt</th><th>Coin</th><th>Sana</th></tr>
+    ${attempts.map((a) => `<tr><td>${esc(a.full_name)}<div class="muted small">@${esc(a.username)}</div></td><td>${a.score}/${a.total}</td><td>${fmtDur(a.duration_sec)}</td><td>${coinsTxt(a.coins)}</td><td>${fmtDate(a.finished_at)}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Hali hech kim</td></tr>'}</table></div>`, '/challenges');
+  const reload = () => viewAdminChallenge(id);
+  $('#addq').onclick = () => openQuestionModal(base, null, reload);
+  $('#impq').onclick = () => openImportModal(base, reload);
+  $$('[data-eq]').forEach((b) => (b.onclick = () => openQuestionModal(base, byId[b.dataset.eq], reload)));
+  $$('[data-dq]').forEach((b) => (b.onclick = async () => {
+    if (!(await confirmBox("Bu savol o'chirilsinmi?"))) return;
+    try { await api('/admin/questions/' + b.dataset.dq, { method: 'DELETE' }); reload(); } catch (e) { toast(e.message, 'bad'); }
+  }));
+}
+
+/* ============================ ADMIN: reyting ================================ */
+async function viewAdminLeaderboard(period) {
+  if (!PERIOD_NAMES[period]) period = 'week';
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/leaderboard');
+  const d = await api('/admin/leaderboard?period=' + period);
+  adminLayout(`<h2>🏆 Reyting — liderlar</h2>
+    <div class="tabs">${Object.keys(PERIOD_NAMES).map((p) => `<a href="#/admin/leaderboard/${p}" class="${p === period ? 'on' : ''}">${PERIOD_NAMES[p]}</a>`).join('')}</div>
+    <p class="muted small">${d.start ? fmtShort(d.start) + ' — ' + fmtShort(d.end) : 'barcha vaqt'} · birinchi 100 ta. Sovg'a/mukofot berish uchun o'tgan hafta/oy g'oliblarini shu yerdan ko'ring.</p>
+    ${lbTable(d.top, false)}`, '/leaderboard');
+}
+
+/* ============================ ADMIN: do'kon ================================= */
+/** Rasmni brauzerda kichraytirib (640px, JPEG) base64 qaytaradi */
+function resizeImage(file) {
+  // blob: URL'lar CSP (img-src 'self' data:) tufayli bloklanadi, shuning uchun data: URL ishlatamiz
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onerror = () => reject(new Error("Rasmni o'qib bo'lmadi"));
+    fr.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const k = Math.min(1, 640 / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
+        const g = c.getContext('2d');
+        g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL('image/jpeg', 0.85).split(',')[1]);
+      };
+      img.onerror = () => reject(new Error("Rasmni o'qib bo'lmadi"));
+      img.src = String(fr.result);
+    };
+    fr.readAsDataURL(file);
+  });
+}
+
+function openItemModal(item, after) {
+  const v = { name: '', description: '', price: 50, stock: '', is_active: true, ...(item || {}) };
+  let newImage = null; let removed = false;
+  modal(item ? "Sovg'ani tahrirlash" : "Yangi sovg'a", `<form id="itf">
+    <label>Nomi<input type="text" name="name" required maxlength="100" value="${esc(v.name)}"></label>
+    <label>Tavsif (ixtiyoriy)<textarea name="description" rows="2" maxlength="500">${esc(v.description)}</textarea></label>
+    <div class="row" style="align-items:flex-start"><label style="flex:1;min-width:140px">Narxi (coin)<input type="number" name="price" min="1" required value="${v.price}"></label>
+    <label style="flex:1;min-width:140px">Omborda soni (bo'sh = cheksiz)<input type="number" name="stock" min="0" value="${v.stock ?? ''}"></label></div>
+    <label>Rasm (JPG, PNG, WEBP)<input type="file" name="img" accept="image/jpeg,image/png,image/webp"></label>
+    <div id="prev" style="margin-bottom:10px">${item && item.has_image ? `<img class="shop-img" style="max-width:200px" src="/api/admin/shop/image/${item.id}?v=${item.image_ver}" alt=""> <button type="button" class="btn small danger" id="rmimg">Rasmni olib tashlash</button>` : ''}</div>
+    <label class="check"><input type="checkbox" name="is_active" ${v.is_active ? 'checked' : ''}> Sotuvda (talabalarga ko'rinadi)</label>
+    <div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Saqlash</button></div></form>`, (body, close) => {
+    const prev = $('#prev', body);
+    $('input[name=img]', body).onchange = async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      try {
+        newImage = await resizeImage(f); removed = false;
+        prev.innerHTML = `<img class="shop-img" style="max-width:200px" src="data:image/jpeg;base64,${newImage}" alt="">`;
+      } catch (err) { toast(err.message, 'bad'); e.target.value = ''; }
+    };
+    const rm = $('#rmimg', body);
+    if (rm) rm.onclick = () => { removed = true; newImage = null; prev.innerHTML = '<span class="muted small">Rasm saqlashda olib tashlanadi</span>'; };
+    $('#itf', body).onsubmit = async (e) => {
+      e.preventDefault();
+      const el = e.target.elements;
+      const payload = { name: el.name.value, description: el.description.value, price: el.price.value, stock: el.stock.value, is_active: el.is_active.checked };
+      if (newImage) payload.image = { data: newImage };
+      else if (removed) payload.remove_image = true;
+      try {
+        await api(item ? `/admin/shop/items/${item.id}` : '/admin/shop/items', { method: item ? 'PUT' : 'POST', body: payload });
+        close(); toast('Saqlandi', 'ok'); after();
+      } catch (err) { toast(err.message, 'bad'); }
+    };
+  });
+}
+
+async function viewAdminShop() {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/shop');
+  const { items } = await api('/admin/shop/items');
+  const byId = Object.fromEntries(items.map((i) => [i.id, i]));
+  adminLayout(`<div class="toolbar"><h2 class="grow" style="margin:0">🛍 Do'kon sovg'alari</h2><button class="btn primary" id="newi">+ Yangi sovg'a</button></div>
+    <div class="table-wrap"><table><tr><th></th><th>Sovg'a</th><th>Narx</th><th>Omborda</th><th>Holat</th><th></th></tr>
+    ${items.map((i) => `<tr><td style="width:70px">${itemImg(i, 'thumb').replace('/api/shop/', '/api/admin/shop/')}</td><td><b>${esc(i.name)}</b><div class="muted small">${esc(i.description)}</div></td><td>${coinsTxt(i.price)}</td><td>${i.stock === null ? '∞' : i.stock}</td>
+      <td>${i.is_active ? '<span class="badge ok">Sotuvda</span>' : '<span class="badge gray">Yashirin</span>'}</td>
+      <td class="actions"><button class="btn small" data-edit="${i.id}">Tahrirlash</button><button class="btn small danger" data-del="${i.id}">O'chirish</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">Hali sovg\'a qo\'shilmagan</td></tr>'}</table></div>`, '/shop');
+  $('#newi').onclick = () => openItemModal(null, viewAdminShop);
+  $$('[data-edit]').forEach((b) => (b.onclick = () => openItemModal(byId[b.dataset.edit], viewAdminShop)));
+  $$('[data-del]').forEach((b) => (b.onclick = async () => {
+    if (!(await confirmBox(`"${byId[b.dataset.del].name}" o'chirilsinmi? (Buyurtmalar tarixi saqlanadi)`))) return;
+    try { await api('/admin/shop/items/' + b.dataset.del, { method: 'DELETE' }); viewAdminShop(); } catch (e) { toast(e.message, 'bad'); }
+  }));
+}
+
+async function viewAdminOrders(status = '') {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/orders');
+  const { orders } = await api('/admin/orders' + (status ? '?status=' + status : ''));
+  adminLayout(`<div class="toolbar"><h2 class="grow" style="margin:0">📦 Buyurtmalar</h2>
+    <select id="os"><option value="">Barchasi</option>${Object.entries(ORDER_STATUS).map(([k, [n]]) => `<option value="${k}" ${k === status ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div class="table-wrap"><table><tr><th>Kim buyurtma bergan</th><th>Sovg'a</th><th>Narx</th><th>Holat</th><th>Sana</th><th></th></tr>
+    ${orders.map((o) => `<tr><td>${esc(o.full_name)}<div class="muted small">@${esc(o.username)}</div></td><td><b>${esc(o.item_name)}</b></td><td>${coinsTxt(o.price)}</td>
+      <td><span class="badge ${ORDER_STATUS[o.status][1]}">${ORDER_STATUS[o.status][0]}</span></td><td>${fmtDate(o.created_at)}</td>
+      <td class="actions">${o.status === 'cancelled' ? '' : `<select data-st="${o.id}" style="width:auto;margin:0">${Object.entries(ORDER_STATUS).map(([k, [n]]) => `<option value="${k}" ${k === o.status ? 'selected' : ''}>${k === 'cancelled' ? 'Bekor qilish (coin qaytadi)' : n}</option>`).join('')}</select>`}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">Buyurtmalar yo\'q</td></tr>'}</table></div>`, '/orders');
+  $('#os').onchange = (e) => viewAdminOrders(e.target.value);
+  $$('[data-st]').forEach((s) => (s.onchange = async () => {
+    if (s.value === 'cancelled' && !(await confirmBox("Buyurtma bekor qilinadi, coin foydalanuvchiga qaytariladi va sovg'a omborga qaytadi. Davom etasizmi?", 'Ha, bekor qilish'))) { viewAdminOrders(status); return; }
+    try { await api('/admin/orders/' + s.dataset.st, { method: 'PUT', body: { status: s.value } }); toast('Yangilandi', 'ok'); } catch (e) { toast(e.message, 'bad'); }
+    viewAdminOrders(status);
+  }));
+}
+
+/* ================================== PREMIUM ================================= */
+const fmtMoney = (n) => Number(n || 0).toLocaleString('ru-RU') + " so'm";
+const fmtDay = (d) => (d ? fmtDate(d).slice(0, 10) : '—');
+const PAY_STATUS = { pending: ['Kutilmoqda', 'gray'], approved: ['Tasdiqlandi', 'ok'], rejected: ['Rad etildi', 'bad'] };
+
+async function viewPremium() {
+  layout('<p class="muted">Yuklanmoqda…</p>', 'premium');
+  const d = await api('/premium');
+  const s = d.settings;
+  state.user.is_premium = d.is_premium; state.user.premium_until = d.premium_until;
+  const msg = encodeURIComponent(`Assalomu alaykum! Premium uchun to'lov qildim. Login: ${state.user.username}. Chek/skrinshot ilova qilindi.`);
+  const tg = s.telegram_url ? `${s.telegram_url}?text=${msg}` : '';
+  const status = d.is_premium
+    ? `<div class="card premium-on">👑 <b>Premium faol</b> — ${fmtDay(d.premium_until)} gacha. Testlardan coin olasiz!</div>`
+    : '<div class="card premium-off">Hozir <b>Free</b> tarifdasiz: testlarda coin berilmaydi. Premium bilan har testning birinchi urinishida to\'g\'ri javoblar uchun coin yig\'asiz.</div>';
+  layout(`<h1>👑 Premium</h1>${status}
+    <div class="card" style="margin-top:14px">
+      <h3>Oylik obuna: ${fmtMoney(s.price)} <span class="muted small">/ ${s.days} kun</span></h3>
+      <ul class="plan"><li>✅ Testlarning birinchi urinishida har to'g'ri javob uchun 🪙 coin</li><li>✅ Haftalik va oylik reytingda qatnashish</li><li>✅ Coinlarga Do'kondan sovg'alar olish</li></ul>
+      <h3 style="margin-top:18px">To'lov tartibi</h3>
+      <ol class="plan">
+        <li>${s.card ? `Kartaga <b>${fmtMoney(s.price)}</b> o'tkazing: <b class="copy" data-copy="${esc(s.card.replace(/\s/g, ''))}">${esc(s.card)}</b>${s.card_owner ? ` (${esc(s.card_owner)})` : ''}` : "To'lov rekvizitlari hali kiritilmagan — admin bilan bog'laning."}</li>
+        <li>Chek yoki skrinshotni Telegram orqali yuboring${s.telegram ? `: <b>@${esc(s.telegram)}</b>` : ''} (xabarda loginingizni yozing: <b>${esc(state.user.username)}</b>).</li>
+        <li>Pastdagi "To'lov qildim" tugmasini bosing. Admin tekshirib, Premium'ni yoqadi.</li>
+      </ol>
+      ${s.note ? `<p class="muted small">${esc(s.note)}</p>` : ''}
+      <div class="row">
+        ${tg ? `<a class="btn primary" href="${esc(tg)}" target="_blank" rel="noopener">📨 Telegramga yuborish</a>` : ''}
+        ${d.pending ? '<span class="badge gray">⏳ So\'rovingiz admin ko\'rib chiqishini kutmoqda</span>' : '<button class="btn" id="paid">✅ To\'lov qildim</button>'}
+      </div>
+    </div>
+    ${d.history.length ? `<h3 style="margin-top:22px">So'rovlarim</h3><div class="table-wrap"><table style="min-width:0"><tr><th>Sana</th><th>Summa</th><th>Muddat</th><th>Holat</th></tr>
+      ${d.history.map((h) => `<tr><td>${fmtDate(h.created_at)}</td><td>${h.amount ? fmtMoney(h.amount) : '—'}</td><td>${h.days} kun</td><td><span class="badge ${PAY_STATUS[h.status][1]}">${PAY_STATUS[h.status][0]}</span></td></tr>`).join('')}</table></div>` : ''}`, 'premium');
+  const paid = $('#paid');
+  if (paid) paid.onclick = async () => {
+    setBusy(paid, true);
+    try { await api('/premium/request', { method: 'POST' }); toast("So'rov yuborildi. Chekni Telegramga yuborishni unutmang!", 'ok'); viewPremium(); } catch (e) { toast(e.message, 'bad'); setBusy(paid, false); }
+  };
+  $$('[data-copy]').forEach((el) => (el.onclick = () => { try { navigator.clipboard.writeText(el.dataset.copy); toast('Karta raqami nusxalandi', 'ok'); } catch { /* ruxsat yo'q */ } }));
+}
+
+/* ============================ ADMIN: Premium ================================ */
+async function viewAdminPremium(status = 'pending') {
+  adminLayout('<p class="muted">Yuklanmoqda…</p>', '/premium');
+  const [{ settings: s }, { requests }, { users }] = await Promise.all([api('/admin/premium/settings'), api('/admin/premium/requests' + (status ? '?status=' + status : '')), api('/admin/users')]);
+  const prem = users.filter((u) => u.premium_until && new Date(u.premium_until) > new Date());
+  adminLayout(`<h2>👑 Premium</h2>
+    <div class="card" style="margin-bottom:18px"><h3>Sozlamalar</h3>
+    <form id="pf2"><div class="row" style="align-items:flex-start">
+      <label style="flex:1;min-width:150px">Oylik narx (so'm)<input type="number" name="premium_price" min="0" required value="${esc(s.premium_price)}"></label>
+      <label style="flex:1;min-width:150px">Muddat (kun)<input type="number" name="premium_days" min="1" max="3650" required value="${esc(s.premium_days)}"></label></div>
+    <div class="row" style="align-items:flex-start">
+      <label style="flex:1;min-width:200px">Karta raqami<input type="text" name="premium_card" maxlength="60" value="${esc(s.premium_card)}" placeholder="8600 0000 0000 0000"></label>
+      <label style="flex:1;min-width:200px">Karta egasi<input type="text" name="premium_card_owner" maxlength="80" value="${esc(s.premium_card_owner)}"></label></div>
+    <label>Telegram (chek yuboriladigan username)<input type="text" name="premium_telegram" maxlength="60" value="${esc(s.premium_telegram ? '@' + s.premium_telegram : '')}" placeholder="@admin_username"></label>
+    <label>Izoh (talabaga ko'rsatiladi)<textarea name="premium_note" rows="2" maxlength="500">${esc(s.premium_note)}</textarea></label>
+    <button class="btn primary">Saqlash</button></form></div>
+    <div class="toolbar"><h3 class="grow" style="margin:0">To'lov so'rovlari</h3>
+      <select id="ps"><option value="">Barchasi</option>${Object.entries(PAY_STATUS).map(([k, [n]]) => `<option value="${k}" ${k === status ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div class="table-wrap"><table><tr><th>Foydalanuvchi</th><th>Summa</th><th>Muddat</th><th>Holat</th><th>Sana</th><th></th></tr>
+    ${requests.map((r) => `<tr><td>${esc(r.full_name)}<div class="muted small">@${esc(r.username)}</div></td><td>${r.amount ? fmtMoney(r.amount) : esc(r.note) || '—'}</td><td>${r.days} kun</td>
+      <td><span class="badge ${PAY_STATUS[r.status][1]}">${PAY_STATUS[r.status][0]}</span></td><td>${fmtDate(r.created_at)}</td>
+      <td class="actions">${r.status === 'pending' ? `<button class="btn small primary" data-ok="${r.id}">Tasdiqlash</button><button class="btn small danger" data-no="${r.id}">Rad etish</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">So\'rovlar yo\'q</td></tr>'}</table></div>
+    <h3 style="margin-top:24px">Premium foydalanuvchilar (${prem.length})</h3>
+    <div class="table-wrap"><table><tr><th>Foydalanuvchi</th><th>Tugash sanasi</th><th></th></tr>
+    ${prem.map((u) => `<tr><td>${esc(u.full_name)} <span class="muted small">@${esc(u.username)}</span></td><td>${fmtDay(u.premium_until)}</td><td class="actions"><button class="btn small" data-addp="${u.id}" data-name="${esc(u.full_name)}">Muddat berish</button></td></tr>`).join('') || '<tr><td colspan="3" class="muted">Hozircha yo\'q</td></tr>'}</table></div>
+    <p class="muted small">Istalgan foydalanuvchiga qo'lda Premium berish: Foydalanuvchilar → 👑 tugmasi.</p>`, '/premium');
+  $('#pf2').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('/admin/premium/settings', { method: 'PUT', body: Object.fromEntries(new FormData(e.target)) }); toast('Saqlandi', 'ok'); viewAdminPremium(status); } catch (err) { toast(err.message, 'bad'); }
+  };
+  $('#ps').onchange = (e) => viewAdminPremium(e.target.value);
+  const act = (id, st) => async () => {
+    try { await api('/admin/premium/requests/' + id, { method: 'PUT', body: { status: st } }); toast(st === 'approved' ? 'Premium yoqildi 👑' : 'Rad etildi', 'ok'); } catch (e) { toast(e.message, 'bad'); }
+    viewAdminPremium(status);
+  };
+  $$('[data-ok]').forEach((b) => (b.onclick = act(b.dataset.ok, 'approved')));
+  $$('[data-no]').forEach((b) => (b.onclick = act(b.dataset.no, 'rejected')));
+  $$('[data-addp]').forEach((b) => (b.onclick = () => openPremiumGrant(b.dataset.addp, b.dataset.name, () => viewAdminPremium(status))));
+}
+
+function openPremiumGrant(userId, name, after) {
+  modal('Premium: ' + name, `<form id="gf2"><p class="muted small">Kunlar mavjud muddat ustiga qo'shiladi. 0 yozsangiz Premium o'chiriladi.</p>
+    <label>Kunlar soni<input type="number" name="days" min="0" max="3650" value="30" required></label>
+    <div class="modal-actions"><button type="button" class="btn" data-close>Bekor qilish</button><button class="btn primary">Saqlash</button></div></form>`, (body, close) => {
+    $('#gf2', body).onsubmit = async (e) => {
+      e.preventDefault();
+      try { await api(`/admin/users/${userId}/premium`, { method: 'POST', body: { days: e.target.elements.days.value } }); close(); toast('Saqlandi', 'ok'); after(); } catch (err) { toast(err.message, 'bad'); }
+    };
+  });
+}
+
+/* ================================== router ================================== */
+async function route() {
+  clearInterval(state.timer);
+  window.onbeforeunload = null;
+  if (!state.checked) {
+    try { state.user = (await api('/auth/me')).user; state.meAt = Date.now(); } catch { state.user = null; }
+    state.checked = true;
+  } else if (state.user && (state.dirty || Date.now() - state.meAt > 15000)) {
+    try { state.user = (await api('/auth/me')).user; state.meAt = Date.now(); state.dirty = false; } catch { /* keyingi so'rovda aniqlanadi */ }
+  }
+  const h = location.hash || '#/';
+  if (!state.user) return viewAuth(h === '#/register' ? 'register' : 'login');
+  if (h === '#/login' || h === '#/register') return go('#/');
+
+  const p = h.slice(2).split('/');
+  const isAdminRoute = p[0] === 'admin';
+  try {
+    if (isAdminRoute && state.user.role !== 'admin') return go('#/');
+    if (h === '#/' || h === '#') return await viewHome();
+    if (p[0] === 'subject' && p[1]) return await viewSubject(p[1]);
+    if (p[0] === 'test' && p[1]) return await viewTest(p[1]);
+    if (p[0] === 'result' && p[1]) return await viewResult(p[1]);
+    if (p[0] === 'challenge') return await viewChallenge();
+    if (p[0] === 'challenge-play') return await viewTest(null, 'challenge');
+    if (p[0] === 'challenge-result' && p[1]) return await viewResult(p[1], 'challenge');
+    if (p[0] === 'leaderboard') return await viewLeaderboard(p[1]);
+    if (p[0] === 'shop') return await viewShop();
+    if (p[0] === 'premium') return await viewPremium();
+    if (p[0] === 'history') return await viewHistory();
+    if (p[0] === 'profile') return viewProfile();
+    if (isAdminRoute) {
+      if (!p[1]) return await viewAdminHome();
+      if (p[1] === 'subjects') return await viewAdminSubjects();
+      if (p[1] === 'subject' && p[2]) return await viewAdminSubject(p[2]);
+      if (p[1] === 'test' && p[2]) return await viewAdminTest(p[2]);
+      if (p[1] === 'results') return await viewAdminResults();
+      if (p[1] === 'users') return await viewAdminUsers();
+      if (p[1] === 'challenges') return await viewAdminChallenges();
+      if (p[1] === 'challenge' && p[2]) return await viewAdminChallenge(p[2]);
+      if (p[1] === 'leaderboard') return await viewAdminLeaderboard(p[2]);
+      if (p[1] === 'shop') return await viewAdminShop();
+      if (p[1] === 'orders') return await viewAdminOrders();
+      if (p[1] === 'premium') return await viewAdminPremium();
+    }
+    return go('#/');
+  } catch (e) {
+    if (state.user) layout(`<div class="card error">${esc(e.message)}</div><p><a href="#/">← Bosh sahifa</a></p>`, '');
+  }
+}
+
+window.addEventListener('hashchange', route);
+route();
